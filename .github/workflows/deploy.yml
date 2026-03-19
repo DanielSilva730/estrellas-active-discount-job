@@ -1,0 +1,64 @@
+name: Deploy to Cloud Run Job (active-discount-etl-job)
+
+on:
+  push:
+    branches:
+      - develop
+      - main
+  workflow_dispatch:
+
+env:
+  GCP_REGION: us-east1
+  # DEV branch -> DEV project, MAIN branch -> PROD project
+  GCP_PROJECT_ID: ${{ github.ref_name == 'main' && secrets.GCP_PROJECT_ID_PROD || secrets.GCP_PROJECT_ID_DEV }}
+  JOB_NAME: estrellas-active-discount-job
+  # NOTE: these Artifact Registry repositories must exist in each project.
+  ARTIFACT_REGISTRY: ${{ github.ref_name == 'main' && 'estrellas-prod-jobs' || 'estrellas-dev-jobs' }}
+  # Backend convention: environment=staging -> DEV, otherwise PROD
+  APP_ENVIRONMENT: ${{ github.ref_name == 'main' && 'prod' || 'staging' }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: "${{ github.ref_name == 'main' && secrets.GCP_SA_KEY_PROD || secrets.GCP_SA_KEY_DEV }}"
+
+      - name: Setup gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Set IMAGE_URI
+        run: |
+          IMAGE_URI="us-east1-docker.pkg.dev/$GCP_PROJECT_ID/$ARTIFACT_REGISTRY/estrellas-active-discount-job:$GITHUB_SHA"
+          echo "IMAGE_URI=$IMAGE_URI" >> $GITHUB_ENV
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker us-east1-docker.pkg.dev
+
+      - name: Build Docker image
+        run: docker build -t "$IMAGE_URI" .
+
+      - name: Push Docker image to Artifact Registry
+        run: docker push "$IMAGE_URI"
+
+      - name: Deploy to Cloud Run Job
+        run: |
+          gcloud run jobs update "$JOB_NAME" \
+            --image "$IMAGE_URI" \
+            --region "$GCP_REGION" \
+            --project "$GCP_PROJECT_ID" \
+            --max-retries 0 \
+            --task-timeout 17200 \
+            || gcloud run jobs create "$JOB_NAME" \
+               --image "$IMAGE_URI" \
+               --region "$GCP_REGION" \
+               --project "$GCP_PROJECT_ID" \
+               --max-retries 0 \
+               --task-timeout 17200 \
+               --set-env-vars "environment=$APP_ENVIRONMENT"
